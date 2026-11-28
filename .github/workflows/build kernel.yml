@@ -338,29 +338,17 @@ jobs:
           patch -p1 --fuzz=3 < 50_add_susfs_in_gki-${{ env.SELECTED_ANDROID_VERSION }}-${{ env.SELECTED_KERNEL_VERSION }}.patch || { echo "::error::SUSFS common patch failed."; exit 1; }
           cd - >/dev/null
 
-          # SukiSU v3 把 SUSFS 的 Kconfig 开关删掉了，补丁里的 CONFIG_KSU_SUSFS_* 必须真实存在才生效
-          KSU_KCONFIG="./common/drivers/kernelsu/Kconfig"
-          if [ -f "$KSU_KCONFIG" ] && ! grep -q 'config KSU_SUSFS' "$KSU_KCONFIG"; then
-            {
-              echo ''
-              echo 'config KSU_SUSFS'
-              echo '	bool "SUSFS support"'
-              echo '	depends on KSU'
-              echo '	default y'
-              echo ''
-              echo 'config KSU_SUSFS_HAS_MAGIC_MOUNT'
-              echo '	bool "SUSFS magic mount"'
-              echo '	depends on KSU_SUSFS'
-              echo '	default y'
-              for s in SUS_PATH SUS_MOUNT SUS_KSTAT SUS_MAP OPEN_REDIRECT SPOOF_UNAME SPOOF_CMDLINE_OR_BOOTCONFIG HIDE_KSU_SUSFS_SYMBOLS PRIORITY_UID_FILTER TRY_UMOUNT ENABLE_LOG; do
-                echo ''
-                echo "config KSU_SUSFS_${s}"
-                echo "	bool \"SUSFS ${s}\""
-                echo '	depends on KSU_SUSFS'
-                echo '	default y'
-              done
-            } >> "$KSU_KCONFIG"
-            echo "[+] KSU_SUSFS Kconfig injected into $KSU_KCONFIG"
+          # KernelSU 侧启用补丁：提供 CONFIG_KSU_SUSFS 开关 + susfs_ksu_sid / is_current_ksu_domain 等胶水
+          KSU_DIR="./KernelSU"
+          ENABLE_PATCH="../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
+          if [ -d "$KSU_DIR" ] && [ -f "$ENABLE_PATCH" ]; then
+            cp "$ENABLE_PATCH" "$KSU_DIR/"
+            cd "$KSU_DIR"
+            patch -p1 --fuzz=3 < 10_enable_susfs_for_ksu.patch || { echo "::error::SUSFS KernelSU-side patch failed."; exit 1; }
+            grep -q 'config KSU_SUSFS$' Kconfig && echo "[+] KSU_SUSFS Kconfig present"
+            cd - >/dev/null
+          else
+            echo "::warning::KernelSU dir or enable patch missing, SUSFS glue unavailable"
           fi
       - name: 应用内核补丁
         shell: bash
