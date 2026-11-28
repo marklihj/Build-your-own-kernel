@@ -457,25 +457,19 @@ jobs:
           GKI_DEFCONFIG="${{ env.GKI_DEFCONFIG_PATH_ENV }}"
           SLS="./common/scripts/setlocalversion"
           
-          # 清理defconfig中的版本设置，防止内核自身逻辑和我们的强制设定冲突
-          if [ -f "$GKI_DEFCONFIG" ]; then
-            sed -i '/^CONFIG_LOCALVERSION=/d' "$GKI_DEFCONFIG"
-            echo 'CONFIG_LOCALVERSION=""' >> "$GKI_DEFCONFIG"
-            sed -i '/^CONFIG_LOCALVERSION_AUTO=/d' "$GKI_DEFCONFIG"
-            echo '# CONFIG_LOCALVERSION_AUTO is not set' >> "$GKI_DEFCONFIG"
-            sort -u "$GKI_DEFCONFIG" -o "$GKI_DEFCONFIG"
-          fi
+          # 关键：绝不覆盖内核自身的版本拼接。原厂 yupei 的版本是
+          #   6.6.118-android15-8-g0908354dac1b-ab16143355-4k
+          # 之前把 CONFIG_LOCALVERSION 清空 + 覆盖 setlocalversion 会把数字版本段和 -4k 段一起搞丢，
+          # 结果 vermagic 变成 "-android15-8-xxx"，vendor_dlkm 的模块全部加载失败。
+          echo "== kernel Makefile version =="
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) =' "./common/Makefile" | head -4 || true
+          echo "== defconfig LOCALVERSION =="
+          grep -E '^CONFIG_LOCALVERSION' "$GKI_DEFCONFIG" || echo "(none)"
 
-          # 强制覆盖setlocalversion脚本，让它只输出我们生成的版本号
+          # 只清 -dirty / -maybe-dirty，保留原始版本逻辑
           if [ -f "$SLS" ]; then
-            if [[ -n "${{ env.FINAL_KERNEL_LOCAL_VERSION }}" ]]; then
-              echo '#!/bin/sh' > "$SLS"
-              echo 'echo "${{ env.FINAL_KERNEL_LOCAL_VERSION }}"' >> "$SLS"
-              chmod +x "$SLS"
-            else
-              # 如果没有生成版本号（理论上不应发生），则只清理-dirty标记以防万一
-              sed -i 's/-dirty//g' "$SLS"
-            fi
+            sed -i 's/-maybe-dirty//g' "$SLS"
+            sed -i 's/-dirty//g' "$SLS"
           fi
 
           # 清理Bazel构建产生的-dirty标记
