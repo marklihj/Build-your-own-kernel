@@ -150,12 +150,7 @@ jobs:
         id: kpm_settings
         run: |
           set -euo pipefail
-          EFFECTIVE_KPM_VALUE=""
-          if [[ "${{ env.SELECTED_ANDROID_VERSION }}" == "android15" && "${{ env.SELECTED_KERNEL_VERSION }}" == "6.6" ]]; then
-            EFFECTIVE_KPM_VALUE="false"
-          else
-            EFFECTIVE_KPM_VALUE="${{ github.event.inputs.use_kpm }}"
-          fi
+          EFFECTIVE_KPM_VALUE="${{ github.event.inputs.use_kpm }}"
           echo "EFFECTIVE_USE_KPM=${EFFECTIVE_KPM_VALUE}" >> $GITHUB_ENV
           echo "effective_kpm_value=${EFFECTIVE_KPM_VALUE}" >> $GITHUB_OUTPUT
       - name: 优化构建空间
@@ -548,18 +543,22 @@ jobs:
             chmod +x pk; ./pk
             if [ -f "oImage" ]; then mv Image Image.o; mv oImage Image; fi
           fi
-      - name: KPM修补 (Android 14/15)
-        if: env.EFFECTIVE_USE_KPM == 'true' && (env.SELECTED_ANDROID_VERSION == 'android14' || env.SELECTED_ANDROID_VERSION == 'android15') && env.SELECTED_KERNEL_VERSION != '6.6'
+      - name: KPM修补 (Android 14/15/16)
+        if: env.EFFECTIVE_USE_KPM == 'true' && (env.SELECTED_ANDROID_VERSION == 'android14' || env.SELECTED_ANDROID_VERSION == 'android15' || env.SELECTED_ANDROID_VERSION == 'android16')
         run: |
           set -euo pipefail
-          IMG_DIR="${{ env.KERNEL_SRC_ROOT }}/bazel-bin/common/kernel_aarch64/"
-          IMG_FILE="$IMG_DIR/Image"
-          if [ -d "$IMG_DIR" ] && [ -f "$IMG_FILE" ]; then
-            cd "$IMG_DIR" || exit 1
-            curl -LSs "https://raw.githubusercontent.com/ShirkNeko/SukiSU_patch/refs/heads/main/kpm/patch_linux" -o pk
-            chmod +x pk; ./pk
-            if [ -f "oImage" ]; then mv Image Image.o; mv oImage Image; fi
-          fi
+          for IMG_DIR in \
+            "${{ env.KERNEL_SRC_ROOT }}/bazel-bin/common/kernel_aarch64" \
+            "${{ env.KERNEL_SRC_ROOT }}/out/android-gki/dist" \
+            "${{ env.KERNEL_SRC_ROOT }}/out/${{ env.SELECTED_ANDROID_VERSION }}-${{ env.SELECTED_KERNEL_VERSION }}/dist"; do
+            if [ -d "$IMG_DIR" ] && [ -f "$IMG_DIR/Image" ]; then
+              cd "$IMG_DIR" || continue
+              curl -LSs "https://raw.githubusercontent.com/ShirkNeko/SukiSU_patch/refs/heads/main/kpm/patch_linux" -o pk
+              chmod +x pk
+              ./pk || echo "::warning::patch_linux failed on $IMG_DIR"
+              if [ -f "oImage" ]; then mv Image Image.o; mv oImage Image; fi
+            fi
+          done
       - name: 复制内核映像到AnyKernel3
         run: |
           set -euo pipefail
