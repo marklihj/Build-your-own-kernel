@@ -287,20 +287,23 @@ jobs:
         working-directory: ${{ env.KERNEL_SRC_ROOT }}
         run: |
           set -euo pipefail
-          echo "Adding SukiSU..."
-          
-          SUKI_TECHNICAL_BRANCH=""
-          if [[ "${{ github.event.inputs.kernelsu_branch }}" == "Dev" ]]; then
-            # 仿照参考工作流，为SukiSU的Dev选择susfs-test分支
-            SUKI_TECHNICAL_BRANCH="susfs-test"
-          else
-            # Stable分支使用susfs-main
-            SUKI_TECHNICAL_BRANCH="susfs-main"
-          fi
-          
-          SUKI_BRANCH_ARG="-s ${SUKI_TECHNICAL_BRANCH}"
-          echo "Using SukiSU setup argument: $SUKI_BRANCH_ARG"
-          curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash $SUKI_BRANCH_ARG
+          echo "Adding SukiSU (builtin branch, SUSFS-glue already merged)..."
+
+          # susfs-main 分支已被上游删除，setup.sh 会静默回落到 main（无 SUSFS 胶水）。
+          # builtin 分支自带 KSU_SUSFS + KPM，是 built-in 内核唯一可用基座。
+          SUKI_REPO="https://github.com/SukiSU-Nova/SukiSU-Nova.git"
+          SUKI_BRANCH="builtin"
+          rm -rf KernelSU
+          git clone --depth 1 -b "$SUKI_BRANCH" "$SUKI_REPO" KernelSU
+          echo "SukiSU commit: $(git -C KernelSU rev-parse --short HEAD)"
+
+          if [ -d common/drivers ]; then DRV="$PWD/common/drivers"; else DRV="$PWD/drivers"; fi
+          ln -sfn "$(realpath --relative-to="$DRV" "$PWD/KernelSU/kernel")" "$DRV/kernelsu"
+          grep -q "kernelsu" "$DRV/Makefile" || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$DRV/Makefile"
+          grep -q 'drivers/kernelsu/Kconfig' "$DRV/Kconfig" || sed -i '/^endmenu/i\source "drivers/kernelsu/Kconfig"' "$DRV/Kconfig"
+
+          grep -q 'config KSU_SUSFS$' KernelSU/kernel/Kconfig && echo "[+] SUSFS glue present in KernelSU" || echo "::warning::no KSU_SUSFS in Kconfig"
+          grep -q 'config KPM$' KernelSU/kernel/Kconfig && echo "[+] KPM present in KernelSU" || echo "::warning::no KPM in Kconfig"
 
       - name: 获取SukiSU实际版本号
         id: get_sukisu_version
@@ -330,32 +333,43 @@ jobs:
             echo "::warning::susfs4ksu is not available, skipping SUSFS patches"
             exit 0
           fi
-          echo "Applying SUSFS patches..."
-          cp ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-${{ env.SELECTED_ANDROID_VERSION }}-${{ env.SELECTED_KERNEL_VERSION }}.patch ./common/
-          cp -r ../susfs4ksu/kernel_patches/fs/* ./common/fs/
-          cp -r ../susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
+          P50="../susfs4ksu/kernel_patches/50_add_susfs_in_gki-${{ env.SELECTED_ANDROID_VERSION }}-${{ env.SELECTED_KERNEL_VERSION }}.patch"
+          echo "Applying SUSFS kernel-side patch: $(basename "$P50")"
+          cp -f "$P50" ./common/
+          cp -rf ../susfs4ksu/kernel_patches/fs/. ./common/fs/
+          cp -rf ../susfs4ksu/kernel_patches/include/linux/. ./common/include/linux/
+
           cd ./common
-          patch -p1 --fuzz=3 < 50_add_susfs_in_gki-${{ env.SELECTED_ANDROID_VERSION }}-${{ env.SELECTED_KERNEL_VERSION }}.patch || { echo "::error::SUSFS common patch failed."; exit 1; }
+          patch -p1 --batch --forward -N --no-backup-if-mismatch --fuzz=3 < "$(basename "$P50")" || true
+          if find . -name '*.rej' -print -quit | grep -q .; then
+            find . -name '*.rej' -print
+            echo "::error::SUSFS patch left rejects"
+            exit 1
+          fi
+          find . -name '*.orig' -delete
+          grep -q 'susfs.o' fs/Makefile || { echo "::error::fs/Makefile not wired for susfs"; exit 1; }
+          echo "[+] SUSFS kernel-side patch applied"
           cd - >/dev/null
 
-          # KernelSU 侧启用补丁：提供 CONFIG_KSU_SUSFS 开关 + susfs_ksu_sid / is_current_ksu_domain 等胶水
-          KSU_DIR="./KernelSU"
-          ENABLE_PATCH="../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
-          if [ -d "$KSU_DIR" ] && [ -f "$ENABLE_PATCH" ]; then
-            cp "$ENABLE_PATCH" "$KSU_DIR/"
-            cd "$KSU_DIR"
-            patch -p1 --fuzz=3 < 10_enable_susfs_for_ksu.patch || { echo "::error::SUSFS KernelSU-side patch failed."; exit 1; }
-            grep -q 'config KSU_SUSFS$' Kconfig && echo "[+] KSU_SUSFS Kconfig present"
-            cd - >/dev/null
-          else
-            echo "::warning::KernelSU dir or enable patch missing, SUSFS glue unavailable"
-          fi
+          # KSU 侧胶水（susfs_ksu_sid / susfs_is_current_ksu_domain / KSU_SUSFS Kconfig）
+          # 已经内建在 SukiSU builtin 分支里，不再套用 10_enable_susfs_for_ksu.patch。
+          grep -q 'susfs_ksu_sid' ./KernelSU/kernel/selinux/selinux.c \
+            && echo "[+] builtin branch ships SUSFS glue" \
+            || echo "::warning::builtin glue missing, SUSFS may fail to link"
+
+          # v3.0.0 管理器用 feature 10003 开关 AVC 日志隐藏，builtin 分支没有这个 feature，
+          # 这里补一个 shim 把它接到 susfs 的静态键上。
+          python3 "$GITHUB_WORKSPACE/scripts/patch_avc_compat.py" "$PWD/KernelSU" "$PWD/common"
       - name: 应用内核补丁
         shell: bash
         run: |
           set -euo pipefail
           COMMON_DIR_PATH="${{ env.KERNEL_SRC_ROOT }}/common"
           apply_hooks_patch() {
+            if grep -q 'susfs.o' "$COMMON_DIR_PATH/fs/Makefile" 2>/dev/null; then
+              echo "[*] SUSFS present, skip syscall_hooks.patch (susfs owns the sucompat hooks)"
+              return 0
+            fi
             cd "$COMMON_DIR_PATH"||exit 1
             HOOKS_PATCH_FILE="${GITHUB_WORKSPACE}/SukiSU_patch/hooks/syscall_hooks.patch"
             if [ -f "$HOOKS_PATCH_FILE" ]; then
@@ -382,6 +396,10 @@ jobs:
             fi
           }
           apply_hide_stuff_patch() {
+            if grep -q 'susfs.o' "$COMMON_DIR_PATH/fs/Makefile" 2>/dev/null; then
+              echo "[*] SUSFS present, skip 69_hide_stuff.patch (overlaps with susfs hooks)"
+              return 0
+            fi
             cd "$COMMON_DIR_PATH"||exit 1
             HIDE_PATCH_FILE="${GITHUB_WORKSPACE}/SukiSU_patch/69_hide_stuff.patch"
             if [ -f "$HIDE_PATCH_FILE" ]; then
@@ -428,8 +446,8 @@ jobs:
           set -euo pipefail
           GKI_PATH="${{ env.GKI_DEFCONFIG_PATH_ENV }}"; if [ ! -f "$GKI_PATH" ]; then exit 1; fi
           upd_cfg() { local k="$1"; local v="$2"; sed -i -e "/^${k}=/d" -e "/^# ${k} is not set/d" "$GKI_PATH"; echo "${k}=${v}" >> "$GKI_PATH"; }
-          cfgs_y=( "CONFIG_KSU" "CONFIG_KSU_MANUAL_HOOK" "CONFIG_TMPFS_XATTR" "CONFIG_TMPFS_POSIX_ACL" "CONFIG_IP_NF_TARGET_TTL" "CONFIG_IP6_NF_TARGET_HL" "CONFIG_IP6_NF_MATCH_HL" "CONFIG_TCP_CONG_ADVANCED" "CONFIG_TCP_CONG_BBR" "CONFIG_NET_SCH_FQ" "CONFIG_KSU_SUSFS" "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT" "CONFIG_KSU_SUSFS_SUS_PATH" "CONFIG_KSU_SUSFS_SUS_MOUNT" "CONFIG_KSU_SUSFS_SUS_MAP" "CONFIG_KSU_SUSFS_SUS_KSTAT" "CONFIG_KSU_SUSFS_TRY_UMOUNT" "CONFIG_KSU_SUSFS_SPOOF_UNAME" "CONFIG_KSU_SUSFS_ENABLE_LOG" "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS" "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG" "CONFIG_KSU_SUSFS_OPEN_REDIRECT" "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER" )
-          cfgs_n=( "CONFIG_KSU_SUSFS_SUS_SU" "CONFIG_KSU_SUSFS_SUS_OVERLAYFS" "CONFIG_TCP_CONG_BIC" "CONFIG_TCP_CONG_WESTWOOD" "CONFIG_TCP_CONG_HTCP" )
+          cfgs_y=( "CONFIG_KSU" "CONFIG_KSU_FEATURE_ADBROOT" "CONFIG_TMPFS_XATTR" "CONFIG_TMPFS_POSIX_ACL" "CONFIG_IP_NF_TARGET_TTL" "CONFIG_IP6_NF_TARGET_HL" "CONFIG_IP6_NF_MATCH_HL" "CONFIG_TCP_CONG_ADVANCED" "CONFIG_TCP_CONG_BBR" "CONFIG_NET_SCH_FQ" "CONFIG_KSU_SUSFS" "CONFIG_KSU_SUSFS_SUS_PATH" "CONFIG_KSU_SUSFS_SUS_MOUNT" "CONFIG_KSU_SUSFS_SUS_KSTAT" "CONFIG_KSU_SUSFS_SUS_MAP" "CONFIG_KSU_SUSFS_SPOOF_UNAME" "CONFIG_KSU_SUSFS_ENABLE_LOG" "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS" "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG" "CONFIG_KSU_SUSFS_OPEN_REDIRECT" "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER" )
+          cfgs_n=( "CONFIG_KSU_DEBUG" "CONFIG_TCP_CONG_BIC" "CONFIG_TCP_CONG_WESTWOOD" "CONFIG_TCP_CONG_HTCP" )
           for ck in "${cfgs_y[@]}"; do upd_cfg "$ck" "y"; done
           for cn in "${cfgs_n[@]}"; do upd_cfg "$cn" "n"; done
           if [[ "${{ env.EFFECTIVE_USE_KPM }}" == "true" ]]; then upd_cfg "CONFIG_KPM" "y"; else upd_cfg "CONFIG_KPM" "n"; fi
