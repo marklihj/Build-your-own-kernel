@@ -359,7 +359,8 @@ jobs:
 
           # v3.0.0 管理器用 feature 10003 开关 AVC 日志隐藏，builtin 分支没有这个 feature，
           # 这里补一个 shim 把它接到 susfs 的静态键上。
-          python3 "$GITHUB_WORKSPACE/scripts/patch_avc_compat.py" "$PWD/KernelSU" "$PWD/common"
+          curl -fsSL "https://raw.githubusercontent.com/marklihj/Build-your-own-kernel/main/scripts/patch_avc_compat.py" -o /tmp/patch_avc_compat.py
+          python3 /tmp/patch_avc_compat.py "$PWD/KernelSU" "$PWD/common"
       - name: 应用内核补丁
         shell: bash
         run: |
